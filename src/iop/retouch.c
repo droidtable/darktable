@@ -3876,7 +3876,17 @@ void process(dt_iop_module_t *self,
   retouch_user_data_t usr_data = { 0 };
   dwt_params_t *dwt_p = NULL;
 
+#ifdef DARKTABLE_ENGINE_ONLY
+  /* engine build: no GUI focus or full pipe exists, so the headless host adapter asks for "display wavelet
+     scale" through request_mask_display PASSTHRU (darktable's "show module's output") and for auto levels with
+     the additional OUTPUT bit (dd_host_render_retouch_scale) */
+  const gboolean display_wavelet_scale =
+    (self->request_mask_display & DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU) == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  const gboolean engine_auto_levels =
+    display_wavelet_scale && (self->request_mask_display & DT_DEV_PIXELPIPE_DISPLAY_OUTPUT);
+#else
   const gboolean display_wavelet_scale = g && dt_iop_has_focus(self) ? g->display_wavelet_scale : FALSE;
+#endif
 
   // we will do all the clone, heal, etc on the input image,
   // this way the source for one algorithm can be the destination from a previous one
@@ -3900,6 +3910,24 @@ void process(dt_iop_module_t *self,
   usr_data.display_scale = p->curr_scale;
 
   // init the decompose routine
+#ifdef DARKTABLE_ENGINE_ONLY
+  /* engine build: the host's request replaces the GUI's full-pipe check */
+  dwt_p = dt_dwt_init(in_retouch, roi_rt->width, roi_rt->height, 4, p->num_scales,
+                      !display_wavelet_scale ? 0 : p->curr_scale,
+                      p->merge_from_scale, &usr_data,
+                      roi_in->scale / piece->iscale);
+  if(dwt_p == NULL) goto cleanup;
+
+  if(display_wavelet_scale)
+  {
+    for(size_t j = 0; j < (size_t)roi_rt->width * roi_rt->height * 4; j += 4)
+      in_retouch[j + 3] = 0.f;
+
+    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+    piece->pipe->bypass_blendif = TRUE;
+    usr_data.mask_display = TRUE;
+  }
+#else
   dwt_p = dt_dwt_init(in_retouch, roi_rt->width, roi_rt->height, 4, p->num_scales,
                       (!display_wavelet_scale
                        || !dt_pipe_is_full(piece->pipe))
@@ -3922,6 +3950,7 @@ void process(dt_iop_module_t *self,
     piece->pipe->bypass_blendif = TRUE;
     usr_data.mask_display = TRUE;
   }
+#endif
 
   if(dt_pipe_is_full(piece->pipe))
   {
@@ -3967,6 +3996,19 @@ void process(dt_iop_module_t *self,
     }
     dt_iop_gui_leave_critical_section(self);
   }
+
+#ifdef DARKTABLE_ENGINE_ONLY
+  /* engine build: desktop's auto levels (the GUI's preview_auto_levels request), on the host's request; the
+     result is left in the piece's params for the host to read back, as desktop's GUI stores it into the params */
+  if(engine_auto_levels)
+  {
+    levels[0] = levels[1] = levels[2] = 0;
+    rt_process_stats(self, piece, in_retouch,
+                     roi_rt->width, roi_rt->height, 4, levels);
+    rt_clamp_minmax(levels, levels);
+    for(int i = 0; i < 3; i++) p->preview_levels[i] = levels[i];
+  }
+#endif
 
   // if user wants to preview a detail scale adjust levels
   if(dwt_p->return_layer > 0
